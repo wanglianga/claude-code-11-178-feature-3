@@ -1,11 +1,12 @@
-# 双屏沟通工作台（题 178）
-# 服务端仅使用 Python 标准库（HTTP 服务 + SSE + 静态资源 + 延迟注入），
-# 无需 pip 安装任何依赖；前端为原生 ES Module，无需构建。
+# 双屏沟通板（题 178-3）
+# 服务端仅使用 Python 标准库；前端为原生 ES Module，dist/ 由 build.py 从 src/ 生成。
 FROM python:3.12-slim
 
 WORKDIR /app
 
+COPY build.py ./build.py
 COPY lab.py ./lab.py
+COPY src ./src
 COPY dist ./dist
 
 ENV PYTHONUNBUFFERED=1 \

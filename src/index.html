@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>双屏沟通板 · 试练中的卡位</title>
+<style>
+  :root{
+    --ink:#1f2733; --muted:#5b6572; --line:#c9d1dc; --bg:#f4f6fa; --card:#fff;
+    --brand:#1859a3; --v2:#0f6b5c; --ok:#1c7a43; --warn:#b3541e;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{font:16px/1.5 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+       color:var(--ink);background:var(--bg)}
+  #app{max-width:930px;margin:0 auto;padding:12px 12px 44px}
+  button,input{font:inherit}
+  button{min-height:44px;padding:6px 14px;margin:4px;border:1px solid var(--line);border-radius:10px;
+         background:var(--card);color:var(--ink);cursor:pointer;touch-action:manipulation}
+  button:hover{border-color:var(--brand)}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  h1{font-size:19px;margin:8px 0 4px}
+  h2{font-size:15px;color:var(--muted);margin:16px 0 6px}
+  output{display:block;min-height:26px;margin:8px 0;font-weight:700}
+  output.ok{color:var(--ok)} output.warn{color:var(--warn)}
+  .bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+  #view-badge{padding:4px 12px;border-radius:999px;background:#e8f1ff;color:var(--brand);
+              font-weight:700;font-size:14px;margin-right:4px}
+  #scroll{height:380px;max-height:46vh;overflow:auto;border:2px solid #555;border-radius:10px;
+          margin-top:8px;background:#fff;touch-action:pan-x pan-y;
+          -webkit-overflow-scrolling:touch}
+  /* 倍率以布局尺寸实现（而非 transform），滚动范围、命中测试在 200% 下都保持准确 */
+  #tiles{--s:1;display:grid;grid-template-columns:repeat(8,calc(90px * var(--s)));
+         grid-auto-rows:calc(64px * var(--s));width:calc(720px * var(--s));
+         margin:0;padding:0;transform:none}
+  #tiles button.card{margin:0;height:100%;width:100%;padding:2px 6px;
+         font-size:calc(17px * var(--s));line-height:1.15;overflow:hidden;overflow-wrap:anywhere;
+         border-radius:0;border-width:1px;touch-action:pan-x pan-y}
+  #tiles button.card:focus{outline:3px solid #f2a900;outline-offset:-3px;z-index:1}
+  ul#messages{list-style:none;margin:6px 0;padding:0;display:flex;flex-direction:column;gap:8px}
+  li.msg{border:1px solid var(--line);border-radius:12px;padding:8px 12px;background:#fff}
+  li.msg.v2{border-color:#a9d8cd;background:#f4fbf9}
+  .vbadge{display:inline-block;padding:1px 8px;border-radius:999px;font-size:12px;font-weight:700;
+          margin-right:8px;background:#e8f1ff;color:var(--brand)}
+  li.msg.v2 .vbadge{background:#e2f4f0;color:var(--v2)}
+  .word{font-size:19px;font-weight:800;margin:0 8px}
+  .pos,.meta{font-size:12px;color:var(--muted)}
+  ol#practice-log{margin:6px 0;padding-left:22px;color:var(--muted)}
+  ol#practice-log li{padding:1px 0}
+  .empty{color:#9aa4b2;font-size:14px}
+  .pairline{font-size:14px;color:var(--muted)}
+  .pairline strong{font-size:16px;color:var(--ink);letter-spacing:1px}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

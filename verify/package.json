@@ -1,9 +1,9 @@
 {
-  "name": "aac-dual-screen-verify",
+  "name": "dual-screen-board-178-3-verify",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "双屏沟通工作台（题 178）Playwright 端到端验证与计时/资源记录",
+  "description": "题 178-3 双屏沟通板 Playwright 验收（390×844 / 760×844，真实触控 + 键盘）",
   "scripts": {
     "check": "node run-checks.mjs"
   },

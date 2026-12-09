@@ -1,370 +1,269 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""双屏沟通工作台 —— 本地/容器服务（修复版）。
+"""双屏沟通板 —— 本地 / 容器服务（题 178-3 修复版）。
 
-在附件 lab.py 的复现服务器基础上修复并增强：
-  * 消息按“本次配对”房间隔离（?pair=CODE，缺省房间 178，与
-    “默认入口 / 另开 /?role=搭档”的复现方式一致）；
-  * POST /messages 以客户端生成的消息 id 幂等去重——同一次确认的重试
-    复用同一 id，连接异常/窗口恢复后的重发绝不会产生第二条；
-    本人重新确认相同内容会生成新 id，自然成为另一条；
-  * 完整保留附件的延迟注入（/tools.js 与 /history.json 各 650ms 等）与
-    voice/review 等实验端点的原始语义；
-  * 新增 /healthz 健康检查与 /__lab/requests 计时日志，供验证脚本记录
-    “实际等待与取得的资源”。
+在附件 lab.py 的复现服务器上只做增量增强，附件语义与端点全部保留：
+  * 保留附件用法：`python lab.py dist` 打印地址后常驻；静态托管与全部实验
+    端点（/release /complete /publish /revoke /archive-* /submit /
+    receipt-status /permission /received /receipt-deliveries）；
+    /badges.svg(.35s) /clip-2.wav(.70s) 延迟与 /cards/v2-1.png 缺失语义不变。
+  * 新增（发布版双屏所需）：--host/--port/--log；/healthz；
+    正式发话 /board/send（按 id 幂等，跨设备双屏同步）、/board/messages、
+    /board/state、/board/adopt（版次同步）。
 
-CLI 兼容附件用法：
-    python lab.py dist                 # 随机端口，打印地址后常驻
-    python lab.py dist --port 8080     # 指定端口
+CLI：
+    python lab.py dist                  # 随机端口，打印地址后常驻
+    python lab.py dist --port 8080      # 指定端口
     python lab.py dist --host 0.0.0.0 --port 8080
 """
-
-from contextlib import contextmanager
-from collections import deque
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import argparse
 import json
-import queue
-import sys
-import threading
 import time
 from pathlib import Path
-from threading import Event, Lock
-from urllib.parse import parse_qs, quote, urlsplit
+from threading import Lock
+from urllib.parse import parse_qs, urlsplit
 
 DEFAULT_PAIR = "178"
-
-# 附件规定的资源响应延迟（秒），必须保持不变。
-DELAYS = {
-    "/tools.js": 0.65,
-    "/history.json": 0.65,
-    "/icons.svg": 0.6,
-    "/tone-a.wav": 0.36,
-    "/tone-b.wav": 0.08,
-    "/cards-ready": 1.0,
-}
+MAX_BOARD_RECORDS = 2000
 
 
-class BoardState:
-    """配对房间与请求日志的共享状态。"""
+class Board:
+    """配对房间：正式发话记录（按 id 幂等）与版次。"""
 
-    def __init__(self, log_path: str | None = None, log_size: int = 20000):
-        self.rooms: dict[str, list[dict]] = {DEFAULT_PAIR: []}
+    def __init__(self):
         self.lock = Lock()
-        self.log_lock = Lock()
-        self.withdrawn = Event()          # /withdraw-review
-        self.voice_withdrawn = Event()    # /voice-revoke
-        self.requests: deque[dict] = deque(maxlen=log_size)
-        self.seq = 0
-        self.log_path = Path(log_path) if log_path else None
-        if self.log_path:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        # SSE 订阅：pair -> 队列集合（双屏即时推送，轮询仅作兜底）
-        self.subscribers: dict[str, set[queue.Queue]] = {}
+        self.rooms: dict[str, list[dict]] = {}
+        self.versions: dict[str, int] = {}
 
-    def subscribe(self, pair: str) -> queue.Queue:
-        pair = (pair or DEFAULT_PAIR).strip() or DEFAULT_PAIR
-        q: queue.Queue = queue.Queue(maxsize=100)
-        with self.lock:
-            self.subscribers.setdefault(pair, set()).add(q)
-        return q
+    @staticmethod
+    def pair_of(pair: str | None) -> str:
+        return (pair or DEFAULT_PAIR).strip() or DEFAULT_PAIR
 
-    def unsubscribe(self, pair: str, q: queue.Queue) -> None:
-        pair = (pair or DEFAULT_PAIR).strip() or DEFAULT_PAIR
+    def version(self, pair: str | None) -> int:
         with self.lock:
-            self.subscribers.get(pair, set()).discard(q)
+            return self.versions.get(self.pair_of(pair), 1)
 
-    def publish(self, pair: str, payload: list[dict]) -> None:
-        pair = (pair or DEFAULT_PAIR).strip() or DEFAULT_PAIR
-        data = json.dumps(payload, ensure_ascii=False)
+    def adopt(self, pair: str | None, version: int) -> int:
         with self.lock:
-            subs = list(self.subscribers.get(pair, ()))
-        for q in subs:
+            self.versions[self.pair_of(pair)] = 2 if int(version) >= 2 else 1
+            return self.versions[self.pair_of(pair)]
+
+    def send(self, pair: str | None, row: dict) -> dict:
+        key = self.pair_of(pair)
+        with self.lock:
+            bucket = self.rooms.setdefault(key, [])
+            for existing in bucket:
+                if existing.get('id') == row.get('id'):
+                    return existing  # 同一次确认的重试：只保留一条
+            version = 2 if int(row.get('version') or 1) >= 2 else 1
+            record = {
+                'id': str(row.get('id') or f'gen-{len(bucket) + 1}'),
+                'pair': key,
+                'from': str(row.get('from') or '表达者'),
+                'word': str(row.get('word') or ''),
+                'index': int(row.get('index') or 0),
+                'version': version,
+                'layout': 'V2' if version == 2 else 'V1',
+                'at': str(row.get('at') or ''),
+                'booked': round(time.time() * 1000),
+            }
+            bucket.append(record)
+            if len(bucket) > MAX_BOARD_RECORDS:
+                del bucket[: len(bucket) - MAX_BOARD_RECORDS]
+            record['seq'] = len(bucket)
+            return record
+
+    def list(self, pair: str | None) -> list[dict]:
+        with self.lock:
+            return [dict(item) for item in self.rooms.get(self.pair_of(pair), [])]
+
+
+def build_handler(root: Path, board: Board, log_path: Path | None):
+    """构造附件兼容的请求处理器；实验端点状态随服务器实例共享。"""
+    state = {
+        'release': 1,
+        'missing': False,
+        'received': {},
+        'attempt': 0,
+        'revoked': False,
+        'receipt_deliveries': [],
+    }
+    archive_file = root / 'archive.json'
+    state['archive'] = json.loads(archive_file.read_text(encoding='utf-8')) if archive_file.exists() else []
+    log_lock = Lock()
+    log_file = Path(log_path) if log_path else None
+    if log_file:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+
+    def log_request(name: str, started: float, status: int):
+        if not log_file:
+            return
+        entry = {
+            'at': round(time.time() * 1000),
+            'path': name,
+            'status': status,
+            'ms': round((time.perf_counter() - started) * 1000, 1),
+        }
+        with log_lock:
             try:
-                q.put_nowait(data)
-            except queue.Full:
-                try:
-                    q.get_nowait()
-                    q.put_nowait(data)
-                except Exception:
-                    pass
+                with log_file.open('a', encoding='utf-8') as fh:
+                    fh.write(json.dumps(entry, ensure_ascii=False) + '\n')
+            except OSError:
+                pass
 
-    def room(self, pair: str) -> list[dict]:
-        pair = (pair or DEFAULT_PAIR).strip() or DEFAULT_PAIR
-        if pair not in self.rooms:
-            self.rooms[pair] = []
-        return self.rooms[pair]
-
-    def append_request(self, entry: dict) -> None:
-        with self.log_lock:
-            self.seq += 1
-            entry["seq"] = self.seq
-            self.requests.append(entry)
-            if self.log_path:
-                try:
-                    with self.log_path.open("a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-                except OSError:
-                    pass
-
-
-def make_handler(root: Path, state: BoardState):
     class Handler(SimpleHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
         def __init__(self, *args):
             super().__init__(*args, directory=str(root))
 
-        # -- 基础日志与计时 -------------------------------------------------
-        def log_message(self, *args):
-            pass  # 附件同样静默；计时进 /__lab/requests
-
-        def send_response(self, code, message=None):
-            self._status_code = code
-            super().send_response(code, message)
+        def log_message(self, *_):
+            pass
 
         def end_headers(self):
-            self.send_header("Cache-Control", "no-store")
+            self.send_header('Cache-Control', 'no-store')
             super().end_headers()
-            start = getattr(self, "_req_start", None)
-            if start is not None:
-                try:
-                    parts = urlsplit(self.path)
-                    state.append_request({
-                        "t": round(time.time(), 3),
-                        "method": getattr(self, "command", "?"),
-                        "path": parts.path,
-                        "query": parts.query,
-                        "status": getattr(self, "_status_code", 0),
-                        "ms": round((time.perf_counter() - start) * 1000, 1),
-                    })
-                except Exception:
-                    pass
 
-        def _pair(self) -> str:
-            qs = parse_qs(urlsplit(self.path).query)
-            return (qs.get("pair") or [DEFAULT_PAIR])[0]
-
-        def _serve_sse(self, pair: str) -> None:
-            """配对房间的即时推送；客户端另有 30ms 轮询兜底。"""
-            q = state.subscribe(pair)
+        def reply(self, value):
+            data = json.dumps(value, ensure_ascii=False).encode()
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("X-Accel-Buffering", "no")
-            self.end_headers()  # 会统一追加 Cache-Control: no-store
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
-            def frame(text: str) -> None:
-                self.wfile.write(text.encode("utf-8"))
-                self.wfile.flush()
-
+        def read_json(self):
+            length = int(self.headers.get('Content-Length') or 0)
+            if not length:
+                return None
             try:
-                frame("retry: 1000\n\n")
-                with state.lock:
-                    snapshot = list(state.room(pair))
-                frame(f"event: messages\ndata: {json.dumps(snapshot, ensure_ascii=False)}\n\n")
-                while True:
-                    try:
-                        data = q.get(timeout=15)
-                        frame(f"event: messages\ndata: {data}\n\n")
-                    except queue.Empty:
-                        frame(": ping\n\n")  # 保活
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return json.loads(self.rfile.read(length))
+            except (ValueError, UnicodeDecodeError):
+                return None
+
+        def _pair(self):
+            return parse_qs(urlsplit(self.path).query).get('pair', [None])[0]
+
+        def do_HEAD(self):
+            if urlsplit(self.path).path == '/cards/v2-1.png' and state['missing']:
+                self.send_error(404)
+                return
+            super().do_HEAD()
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            name = url.path
+            pair = self._pair()
+            started = time.perf_counter()
+            status = 200
+            try:
+                if name == '/healthz':
+                    self.reply({'ok': True})
+                elif name == '/board/state':
+                    self.reply({'pair': Board.pair_of(pair), 'version': board.version(pair)})
+                elif name == '/board/messages':
+                    self.reply({'pair': Board.pair_of(pair), 'messages': board.list(pair)})
+                elif name == '/release':
+                    self.reply(state['release'])
+                elif name == '/received':
+                    self.reply(list(state['received'].values()))
+                elif name == '/receipt-deliveries':
+                    self.reply(state['receipt_deliveries'])
+                elif name == '/archive-status':
+                    self.reply({'records': len(state['archive'])})
+                elif name == '/archive-search':
+                    query = parse_qs(url.query).get('q', [''])[0]
+                    if query == '喝水':
+                        time.sleep(.24)
+                    rows = [row for row in state['archive']
+                            if query in row['current'] or any(query in term for term in row['revisions'])]
+                    self.reply(rows)
+                elif name == '/permission':
+                    self.reply(not state['revoked'])
+                elif name == '/cards/v2-1.png' and state['missing']:
+                    status = 404
+                    self.send_error(404)
+                else:
+                    if name == '/badges.svg':
+                        time.sleep(.35)
+                    if name == '/clip-2.wav':
+                        time.sleep(.70)
+                    super().do_GET()
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
                 pass
             finally:
-                state.unsubscribe(pair, q)
+                log_request(name, started, status)
 
-        def reply_json(self, value, status: int = 200):
-            data = json.dumps(value, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            try:
-                self.wfile.write(data)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                pass
-
-        # -- GET 路由 -------------------------------------------------------
-        def do_GET(self):
-            self._req_start = time.perf_counter()
-            try:
-                path = urlsplit(self.path).path
-
-                if path == "/healthz":
-                    self.reply_json({"ok": True})
-                    return
-
-                if path == "/events":
-                    self._serve_sse(self._pair())
-                    return
-
-                if path == "/__lab/requests":
-                    qs = parse_qs(urlsplit(self.path).query)
-                    only_path = (qs.get("path") or [None])[0]
-                    only_method = (qs.get("method") or [None])[0]
-                    since = int((qs.get("since") or ["0"])[0])
-                    rows = [
-                        r for r in state.requests
-                        if r["seq"] > since
-                        and (not only_path or r["path"] == only_path)
-                        and (not only_method or r["method"] == only_method)
-                    ]
-                    self.reply_json({"requests": rows, "seq": state.seq})
-                    return
-
-                if path == "/__lab/rooms":
-                    with state.lock:
-                        self.reply_json({p: len(ms) for p, ms in state.rooms.items()})
-                    return
-
-                if path in ("/voice-session", "/personal-session"):
-                    cookie = "voice=allowed" if path == "/voice-session" else "review=participant"
-                    self.send_response(200)
-                    self.send_header("Set-Cookie", cookie + "; Path=/; HttpOnly; SameSite=Strict")
-                    self.end_headers()
-                    return
-
-                if path.startswith("/tone-") and path.endswith(".wav"):
-                    cookies = self.headers.get("Cookie", "").split("; ")
-                    if "voice=allowed" not in cookies or (
-                        path == "/tone-a.wav" and state.voice_withdrawn.is_set()
-                    ):
-                        self.send_error(403)
-                        return
-
-                if path == "/messages":
-                    with state.lock:
-                        self.reply_json(list(state.room(self._pair())))
-                    return
-
-                if path in ("/review-data", "/personal-data"):
-                    personal = path == "/personal-data"
-                    if personal and "review=participant" not in self.headers.get("Cookie", "").split("; "):
-                        self.send_error(403)
-                        return
-                    allowed = personal or not state.withdrawn.is_set()
-                    rows = json.loads((root / "events.json").read_text(encoding="utf-8"))
-                    if not allowed:
-                        rows[8]["text"] = ""
-                    time.sleep(0.28)
-                    self.reply_json(rows)
-                    return
-
-                if path == "/events.json":
-                    self.send_error(404)
-                    return
-
-                if path in DELAYS:
-                    time.sleep(DELAYS[path])
-
-                if path == "/cards-ready":
-                    self.reply_json({"ready": True})
-                    return
-
-                super().do_GET()
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                pass
-            except FileNotFoundError:
-                self.send_error(404)
-            except Exception as exc:  # 服务器不应因单个请求崩溃
-                try:
-                    self.send_error(500, f"server error: {exc}")
-                except Exception:
-                    pass
-
-        # -- POST 路由 ------------------------------------------------------
         def do_POST(self):
-            self._req_start = time.perf_counter()
+            url = urlsplit(self.path)
+            name = url.path
+            pair = self._pair()
+            started = time.perf_counter()
             try:
-                path = urlsplit(self.path).path
-
-                if path == "/voice-revoke":
-                    state.voice_withdrawn.set()
-                    self.reply_json({"withdrawn": True})
-                    return
-                if path == "/voice-reset":
-                    state.voice_withdrawn.clear()
-                    self.reply_json({"withdrawn": False})
-                    return
-                if path == "/withdraw-review":
-                    state.withdrawn.set()
-                    self.reply_json({"withdrawn": True})
-                    return
-                if path != "/messages":
+                if name == '/board/send':
+                    row = self.read_json()
+                    if not isinstance(row, dict):
+                        self.send_error(400)
+                        return
+                    self.reply(board.send(pair, row))
+                elif name == '/board/adopt':
+                    payload = self.read_json() or {}
+                    self.reply({'version': board.adopt(pair, int(payload.get('version') or 2))})
+                elif name == '/publish':
+                    state['release'], state['missing'] = 2, True
+                    self.reply(state['release'])
+                elif name == '/complete':
+                    state['missing'] = False
+                    self.reply(state['release'])
+                elif name == '/revoke':
+                    state['revoked'] = True
+                    self.reply(True)
+                elif name == '/archive-correction':
+                    row = next(item for item in state['archive'] if item['id'] == 'EV-3042')
+                    if row['version'] == 2:
+                        row['revisions'].append(row['current'])
+                        row.update(current='常温水', version=3)
+                    self.reply(row)
+                elif name == '/receipt-status':
+                    ids = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    self.reply([receipt_id for receipt_id in ids if receipt_id in state['received']])
+                elif name == '/submit':
+                    rows = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    state['attempt'] += 1
+                    state['receipt_deliveries'].append([row['id'] for row in rows])
+                    for row in rows[:3] if state['attempt'] == 1 else rows:
+                        state['received'].setdefault(row['id'], dict(row, booked=round(time.time() * 1000)))
+                    self.reply([row['id'] for row in (rows[:2] if state['attempt'] == 1 else rows)])
+                else:
                     self.send_error(404)
-                    return
-
-                length = int(self.headers.get("Content-Length", "0") or "0")
-                item = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
-                pair = self._pair()
-                with state.lock:
-                    room = state.room(pair)
-                    # 幂等：同一 id（同一次确认的重试/窗口恢复重发）只保留一条；
-                    # 没有 id 的异常请求直接丢弃，避免污染记录。
-                    if item.get("id") and not any(row.get("id") == item["id"] for row in room):
-                        room.append(item)
-                    snapshot = list(room)
-                state.publish(pair, snapshot)  # SSE 即时通知两屏
-                self.reply_json(snapshot)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
                 pass
-            except Exception as exc:
-                try:
-                    self.send_error(400, f"bad request: {exc}")
-                except Exception:
-                    pass
+            finally:
+                log_request(name, started, 200)
+
+        def send_error(self, code, message=None, explain=None):
+            super().send_error(code, message, explain)
 
     return Handler
 
 
-def build_server(root: Path, host: str, port: int, log_path: str | None = None):
-    state = BoardState(log_path=log_path)
-    handler = make_handler(root, state)
-    server = ThreadingHTTPServer((host, port), handler)
-    server.board_state = state  # type: ignore[attr-defined]
-    return server
+def serve(root: Path, host: str = '127.0.0.1', port: int = 0, log_path: str | None = None):
+    board = Board()
+    handler = build_handler(root, board, Path(log_path) if log_path else None)
+    with ThreadingHTTPServer((host, port), handler) as server:
+        print(f'http://{host}:{server.server_port}', flush=True)
+        try:
+            server.serve_forever()
+        finally:
+            server.server_close()
 
 
-@contextmanager
-def hosting(root, host: str = "127.0.0.1", port: int = 0, log_path: str | None = None):
-    """与附件 lab.py 相同的上下文管理器用法（测试/脚本可 import）。"""
-    root = Path(root).resolve()
-    server = build_server(root, host, port, log_path)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://{host}:{server.server_port}"
-    finally:
-        server.shutdown()
-        thread.join()
-        server.server_close()
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="双屏沟通工作台服务器")
-    parser.add_argument("root", nargs="?", default="dist", help="静态资源目录（默认 dist）")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=0, help="端口；0 表示随机端口（附件默认）")
-    parser.add_argument("--log", default=None, help="请求计时 JSONL 日志路径（可选）")
-    args = parser.parse_args(argv)
-
-    root = Path(args.root).resolve()
-    if not root.is_dir():
-        print(f"根目录不存在: {root}", file=sys.stderr)
-        return 2
-
-    server = build_server(root, args.host, args.port, args.log)
-    url = f"http://{args.host}:{server.server_port}"
-    # 与附件一致：直接打印可打开的地址；验证脚本也用这一行解析端口。
-    print(url, flush=True)
-    print(f"表达者入口: {url}/", flush=True)
-    print(f"搭档入口:   {url}/?role={quote('搭档')}", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\n已停止", flush=True)
-    finally:
-        server.server_close()
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='双屏沟通板服务器')
+    parser.add_argument('root', nargs='?', default='dist')
+    parser.add_argument('--host', default='127.0.0.1')
+    parser.add_argument('--port', type=int, default=0)
+    parser.add_argument('--log', default=None)
+    args = parser.parse_args()
+    serve(Path(args.root).resolve(), args.host, args.port, args.log)
